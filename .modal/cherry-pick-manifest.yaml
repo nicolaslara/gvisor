@@ -1,0 +1,95 @@
+# Curated cherry-picks for this week's release; consumed by
+# apply-manifest.sh. Replaced fresh each week. File order is apply order:
+# upstream landed commits first, then unlanded PRs. Proprietary (MODAL:)
+# commits are not listed here; rebase-proprietary.sh replays them last.
+# See .modal/README.md.
+
+release: "20260813"
+
+# Everything release/20260720 carried that is not listed below already
+# landed upstream by the branch point; see .modal/README.md for how to
+# re-audit that before cutting.
+dependencies: []
+
+# Upstream fixes for bugs already in the branch. Applied in upstream
+# chronological order, ahead of every feature pick.
+upstream_fixes:
+  - commit: 96112bd75f6f5c7857cf6ae22e493c625848604a
+    note: "TOCTOU MSG_PEEK refcount race in netstack icmp/packet/raw/udp
+      endpoints: peek returned a packet without IncRef before dropping the
+      queue mutex. Use-after-free class; netstack is the default network."
+  - commit: 05f3435e51f22f019206cf5dcc7538056bcbc7e7
+    note: "gofer dropped the endpoint-bearing-dentry reference when adopting a
+      cached inode, so a bound AF_UNIX socket could be reclaimed and lose its
+      host FD while still named on the filesystem."
+  - commit: 573a9e73cf844f9196cbdf776d6a98836b5c0f5c
+    note: "SECURITY, CHANGES DEFAULT BEHAVIOR: character device opens on gofer
+      mounts (rootfs and bind mounts) were passed through to the host. They are
+      now dispatched to the sentry device registry, and devices the sentry does
+      not implement fail instead of opening the host device. The new
+      --character-device-policy defaults to emulated-only; prefer-emulated or
+      passthrough restore the old behavior if a workload regresses."
+  - commit: 5f906c777f74cede136c828b79d814b86a708272
+    note: "unix socket shutdown notified only readable/writable, so a poller
+      waiting solely on POLLHUP/POLLRDHUP slept until its timeout."
+  - commit: a7402ea5de253311ea085d054fc8540eb26af4be
+    note: "defense in depth: getParentFD() now resolves with openat2
+      RESOLVE_NO_SYMLINKS so a swapped path component cannot redirect
+      resolution. Carries the matching fsgofer seccomp filter entry; needs
+      host kernel >= 5.6 for openat2."
+
+# Landed on upstream master after the branch point; urgently wanted.
+urgent_landed_features:
+  - commit: ff02bc5c5932ac8dcc1933d2663b0147855c5841
+    note: "PR #14021, RDMA netlink protocol for device discovery; prerequisite
+      of the generic proxy below"
+  - commit: 863a49d873c550c0596359813224354e80e1a0b6
+    note: "PR #14021, generic proxy for RDMA devices needing no plugin.
+      Must precede PR #13882: EFA registers alongside genericproxy in
+      runsc/boot/loader.go."
+  - commit: 519cbb67df1073c694ba81da26fb4d09b4623dd3
+    note: "PR #13955, realistic sets from nvproxy PopularCapabilitySets()"
+  - commit: a10e246e7232b1bc7986c8fefad11fd5d319d9fe
+    note: "PR #14008, mm: MAP_FIXED_NOREPLACE"
+
+# Open google/gvisor PRs, tested and approved internally.
+unlanded_features:
+  - pr: 13989
+    note: "nvproxy NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2"
+    commits:
+      - d3187e7244b2cac3f7144777e4ad625cf139cad7
+  - pr: 13882
+    note: "AWS EFA support in rdmaproxy. Approved upstream. Depends on the
+      genericproxy commit above."
+    commits:
+      - d20f077d1cffe039c7c4690e5c8ee63668053a41
+  - pr: 14069
+    note: "nvproxy MAXWELL_PROFILER_CONTEXT allocation class"
+    commits:
+      - ebbfad5ae836d6d0829f264d08930be41c388a6d
+  - pr: 13994
+    note: "nvproxy NV01_MEMORY_DEVICELESS and GR SM_ISSUE_RATE_MODIFIER_V2.
+      Adds a class ID adjacent to #14069's and #14005's in
+      pkg/abi/nvgpu/classes.go; all three conflicts are additive."
+    commits:
+      - 14848b8b4c6c5d83ab41e46c09f77b14cfb1abec
+  - pr: 14005
+    note: "nvproxy NV_EVENT_BUFFER; branched off #13994 so it re-adds that
+      PR's NV01_MEMORY_DEVICELESS constant"
+    commits:
+      - f48dedc9fd8578b091327c5a9175720bb967dd32
+  - pr: 14134
+    note: "empty /proc/modules in procfs"
+    commits:
+      - e0efc73d3288c9025d2bf76cd0bc9c31b78baaef
+  - pr: 14002
+    note: "nvproxy: CLOCK_MONOTONIC_RAW as a clock distinct from
+      CLOCK_MONOTONIC under capProfiling, tracking the host's raw clock.
+      Nsight Systems/CUPTI build trace timelines from it."
+    commits:
+      - b35c44da018a58bdd7f3e5423bf4e107d5159b65
+  - pr: 13199
+    note: "erofs LRU dentry cache to bound memory usage; v2 branch, rebased
+      by the author since release/20260720 picked it"
+    commits:
+      - 9bc89d325ca8ac64949a31bb6a5d798e5ac59059
