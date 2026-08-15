@@ -758,6 +758,18 @@ func (c *Container) TarRootfsUpperLayer(outFD *os.File) error {
 	return c.Sandbox.TarRootfsUpperLayer(c.ID, outFD)
 }
 
+// FsMutationLog drains a mutation-log segment of the overlay upper layer into the persistent
+// host log file adopted at boot (see kernel.FsMutationLog). It does not clone the filestore;
+// the caller reflinks the filestore's and the log's physical backing files while the container
+// is paused. length is the size of the written segment; the caller reads [0, length).
+func (c *Container) FsMutationLog(path string, sinceGen uint64) (generation uint64, length uint64, err error) {
+	log.Debugf("FsMutationLog, cid: %s, path: %q", c.ID, path)
+	if !c.IsSandboxRunning() {
+		return 0, 0, fmt.Errorf("sandbox is not running")
+	}
+	return c.Sandbox.FsMutationLog(path, sinceGen)
+}
+
 // SignalContainer sends the signal to the container. If all is true and signal
 // is SIGKILL, then waits for all processes to exit before returning.
 // SignalContainer returns an error if the container is already stopped.

@@ -40,10 +40,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -131,6 +133,37 @@ type filesystem struct {
 
 	// ovlWhiteout is the shared overlay whiteout device. It is protected by mu.
 	ovlWhiteout *deviceFile
+
+	// Mutation-log state (see fsmutationlog.go), enabled per-mount via
+	// FilesystemOpts.EnableMutationLog. logEnabled is the gate: set once at creation for an
+	// enabled mount and never changed afterwards, it is loaded lock-free by the append helpers so
+	// a disabled mount's mutation sites pay a single atomic load and nothing else. When it is
+	// false the helpers are no-ops and the remaining fields are unused. logGen is the generation
+	// counter (bumped once per drain, starting at 1); logMu guards the rest. An enabled mount
+	// adopts a host log file donated at boot (logFD) and mmaps it (logMapping, grown on demand,
+	// size logMapSize) at creation; records (structural + NODESTATE) are then memcpy'd into it
+	// at logOff in commit order, during execution and out of the snapshot pause. logScratch
+	// encodes one record append. logOpenFiles refs writable file descriptions per inode; their
+	// writes are journaled lazily (a NODESTATE at close, or at the drain while open).
+	// mmapWritable are inodes whose writable shared mapping bypasses the write path,
+	// re-emitted each drain until unmapped. logFailed is set on
+	// the first overflow (logBufCap) and never cleared: appends become no-ops and
+	// every drain returns ErrMutationLogOverflowed, so the consumer falls back to a full walk.
+	// None of this is saved
+	// across checkpoint/restore (logEnabled restores to false, leaving a restored mount inert --
+	// fsmutationlog is not supported after restore).
+	logEnabled        atomicbitops.Bool   `state:"nosave"`
+	logGen            atomicbitops.Uint64 `state:"nosave"`
+	logMu             sync.Mutex          `state:"nosave"`
+	logFD             int                 `state:"nosave"`
+	logOff            uint64              `state:"nosave"`
+	logMapping        []byte              `state:"nosave"`
+	logMapSize        uint64              `state:"nosave"`
+	logScratch        []byte              `state:"nosave"`
+	logOpenFiles      map[*inode]uint64   `state:"nosave"`
+	mmapWritable      map[*inode]struct{} `state:"nosave"`
+	lastEmittedLogGen uint64              `state:"nosave"`
+	logFailed         bool                `state:"nosave"`
 }
 
 // Name implements vfs.FilesystemType.Name.
@@ -172,6 +205,18 @@ type FilesystemOpts struct {
 	// DisableDefaultSizeLimit disables setting a default size limit. In Linux,
 	// SB_KERNMOUNT has this effect on tmpfs mounts; see mm/shmem.c:shmem_fill_super().
 	DisableDefaultSizeLimit bool
+
+	// EnableMutationLog turns on mutation-log tracking (see fsmutationlog.go) for this
+	// mount from creation. Only the disk-backed overlay upper -- the sole FSMutationLog
+	// target -- sets it, so ordinary tmpfs mounts pay no logging cost. When false, logEnabled
+	// stays false and every append helper is a no-op. When true, MutationLogFD must be set.
+	EnableMutationLog bool
+
+	// MutationLogFD is the host log file the mount journals to, donated at boot. It is
+	// adopted and mmap'd at creation, so structural records are written to it during
+	// execution. Required when EnableMutationLog is set; ownership is transferred to
+	// GetFilesystem.
+	MutationLogFD *fd.FD
 
 	// AllowXattrPrefix is a set of xattr namespace prefixes that this
 	// tmpfs mount will allow.
@@ -402,6 +447,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		maxSizeInPages:   maxSizeInPages,
 		maxInodes:        maxInodes,
 		allowXattrPrefix: allowXattrPrefix,
+		logFD:            -1, // no mutation-log file adopted yet
 	}
 	fs.vfsfs.Init(vfsObj, newFSType, &fs)
 	if tmpfsOptsOk && tmpfsOpts.MaxFilenameLen > 0 {
@@ -454,6 +500,28 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		ctx.Infof("tmpfs.filesystem: loaded SourceTar in %s", time.Since(timeUntarStart))
 	}
 
+	// Enable mutation-log tracking from creation when requested (only the disk-backed
+	// overlay upper sets EnableMutationLog) by adopting and mapping the donated log file, so
+	// structural records are written to the host file during execution from the first mutation
+	// on -- there is no separate pre-adoption buffering path. This is done after any SourceTar
+	// untar above so an enabled mount does not pay to log its initial population (the overlay
+	// upper has no SourceTar and starts empty, so it is still tracked in full). A mount left
+	// disabled (logEnabled false) pays nothing.
+	if tmpfsOptsOk && tmpfsOpts.EnableMutationLog {
+		if tmpfsOpts.MutationLogFD == nil {
+			fs.vfsfs.DecRef(ctx)
+			return nil, nil, fmt.Errorf("tmpfs: EnableMutationLog set without a MutationLogFD")
+		}
+		fs.logFD = tmpfsOpts.MutationLogFD.Release()
+		if err := fs.ensureLogCap(fmlgHeaderSize); err != nil {
+			fs.vfsfs.DecRef(ctx)
+			return nil, nil, fmt.Errorf("tmpfs: map mutation log: %w", err)
+		}
+		fs.logOff = fmlgHeaderSize
+		fs.logGen.Store(1)
+		fs.logEnabled.Store(true)
+	}
+
 	return &fs.vfsfs, &root.vfsd, nil
 }
 
@@ -468,6 +536,14 @@ func (fs *filesystem) Release(ctx context.Context) {
 		fs.ovlWhiteout.inode.decLinksLocked(ctx)
 	}
 	fs.mu.Unlock()
+	if fs.logMapping != nil {
+		unix.Munmap(fs.logMapping)
+		fs.logMapping = nil
+	}
+	if fs.logFD >= 0 {
+		unix.Close(fs.logFD)
+		fs.logFD = -1
+	}
 	if fs.mf.ResourceID().Ok() {
 		// If ResourceID is set, then this is a private MemoryFile which needs
 		// to be destroyed since this tmpfs is the only user.
@@ -1238,7 +1314,12 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts)
+	d := fd.dentry()
+	if err := d.inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts); err != nil {
+		return err
+	}
+	d.inode.fs.logDirty(d.inode)
+	return nil
 }
 
 // StatFS implements vfs.FileDescriptionImpl.StatFS.
@@ -1258,12 +1339,22 @@ func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOption
 
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
 func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
-	return fd.dentry().inode.setXattr(auth.CredentialsFromContext(ctx), &opts)
+	d := fd.dentry()
+	if err := d.inode.setXattr(auth.CredentialsFromContext(ctx), &opts); err != nil {
+		return err
+	}
+	d.inode.fs.logDirty(d.inode)
+	return nil
 }
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
 func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
-	return fd.dentry().inode.removeXattr(auth.CredentialsFromContext(ctx), name)
+	d := fd.dentry()
+	if err := d.inode.removeXattr(auth.CredentialsFromContext(ctx), name); err != nil {
+		return err
+	}
+	d.inode.fs.logDirty(d.inode)
+	return nil
 }
 
 // GetPosixACL implements vfs.FileDescriptionImpl.GetPosixACL.
