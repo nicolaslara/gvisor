@@ -39,6 +39,13 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return linuxerr.EFAULT
 	}
 
+	// Before committing a new page, apply guest OOM back-pressure: if the sandbox
+	// is at its memory limit, pause here (interruptibly) until the OOM killer
+	// reclaims memory. This runs with no MemoryManager locks held and guarantees
+	// a fast-allocating workload cannot overshoot the limit and get the whole
+	// sandbox OOM-killed by the host.
+	mm.mf.WaitForOOMHeadroom(ctx)
+
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
 	// existing pmas, we wouldn't have faulted.
 
@@ -1486,9 +1493,9 @@ func (mm *MemoryManager) VirtualMemorySizeRange(ar hostarch.AddrRange) uint64 {
 
 // ResidentSetSize returns the value advertised as mm's RSS in bytes.
 func (mm *MemoryManager) ResidentSetSize() uint64 {
-	mm.activeMu.RLock()
-	defer mm.activeMu.RUnlock()
-	return mm.curRSS
+	// curRSS is stored atomically, so no lock is required. This lets the guest
+	// OOM killer snapshot every process's RSS without contending on activeMu.
+	return mm.curRSS.Load()
 }
 
 // MaxResidentSetSize returns the value advertised as mm's max RSS in bytes.
