@@ -557,7 +557,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct 
 	}
 	// Ensure that the parent directory is copied-up so that we can create the
 	// new file in the upper layer.
-	if err := parent.copyUpMaybeSyntheticMountpointLocked(ctx, ct == createSyntheticMountpoint); err != nil {
+	if err := fs.copyUpMaybeSyntheticMountpointLocked(ctx, parent, ct == createSyntheticMountpoint); err != nil {
 		return err
 	}
 
@@ -676,6 +676,8 @@ func (fs *filesystem) GetParentDentryAt(ctx context.Context, rp *vfs.ResolvingPa
 }
 
 // LinkAt implements vfs.FilesystemImpl.LinkAt.
+//
+// +checklocksignore
 func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.VirtualDentry) error {
 	return fs.doCreateAt(ctx, rp, createNonDirectory, func(parent *dentry, childName string, haveUpperWhiteout bool) error {
 		if rp.Mount() != vd.Mount() {
@@ -685,7 +687,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if old.isDir() {
 			return linuxerr.EPERM
 		}
-		if err := old.copyUpLocked(ctx); err != nil {
+		if err := fs.copyUpLocked(ctx, old); err != nil { // +checklocksignore
 			return err
 		}
 		vfsObj := fs.vfsfs.VirtualFilesystem()
@@ -830,7 +832,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		if mustCreate {
 			return nil, linuxerr.EEXIST
 		}
-		if err := start.ensureOpenableLocked(ctx, rp, &opts); err != nil {
+		if err := fs.ensureOpenableLocked(ctx, rp, start, &opts); err != nil {
 			return nil, err
 		}
 		start.IncRef()
@@ -884,7 +886,7 @@ afterTrailingSymlink:
 	if rp.MustBeDir() && !child.isDir() {
 		return nil, linuxerr.ENOTDIR
 	}
-	if err := child.ensureOpenableLocked(ctx, rp, &opts); err != nil {
+	if err := fs.ensureOpenableLocked(ctx, rp, child, &opts); err != nil {
 		return nil, err
 	}
 	child.IncRef()
@@ -894,7 +896,9 @@ afterTrailingSymlink:
 }
 
 // Preconditions: filesystem.renameMu must be locked.
-func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions) error {
+//
+// +checklocksread:fs.renameMu
+func (fs *filesystem) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, opts *vfs.OpenOptions) error {
 	ats := vfs.AccessTypesForOpenFlags(opts)
 	if err := d.checkPermissions(rp.Credentials(), ats); err != nil {
 		return err
@@ -927,7 +931,7 @@ func (d *dentry) ensureOpenableLocked(ctx context.Context, rp *vfs.ResolvingPath
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	return d.copyUpLocked(ctx)
+	return fs.copyUpLocked(ctx, d)
 }
 
 // Preconditions: If vfs.AccessTypesForOpenFlags(opts).MayWrite() and d is not a
@@ -978,6 +982,9 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 // Preconditions:
 //   - parent.dirMu must be locked.
 //   - parent does not already contain a child named rp.Component().
+//   - filesystem.renameMu must be locked.
+//
+// +checklocksread:fs.renameMu
 func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, opts *vfs.OpenOptions, ds **[]*dentry, haveUpperWhiteout bool) (*vfs.FileDescription, error) {
 	creds := rp.Credentials()
 	if err := parent.checkPermissions(creds, vfs.MayWrite); err != nil {
@@ -992,7 +999,7 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 	}
 	defer mnt.EndWrite()
 
-	if err := parent.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, parent); err != nil {
 		return nil, err
 	}
 
@@ -1201,19 +1208,19 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	// renamed and oldParent need to be copied-up before they're renamed on the
 	// upper layer.
-	if err := renamed.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, renamed); err != nil {
 		return err
 	}
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
+		if err := fs.copyUpDescendantsLocked(ctx, renamed, &ds); err != nil {
 			return err
 		}
 	}
 	// newParent must be copied-up before it can contain renamed on the upper
 	// layer.
-	if err := newParent.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, newParent); err != nil {
 		return err
 	}
 	// If replaced exists, it doesn't need to be copied-up, but we do need to
@@ -1388,7 +1395,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 
 	// Ensure that parent is copied-up before potentially holding child.copyMu
 	// below.
-	if err := parent.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, parent); err != nil {
 		return err
 	}
 
@@ -1507,7 +1514,7 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.renameMuRUnlockAndCheckDrop(ctx, &ds)
 		return err
 	}
-	err = d.setStatLocked(ctx, rp, opts)
+	err = fs.setStatLocked(ctx, rp, d, opts)
 	fs.renameMuRUnlockAndCheckDrop(ctx, &ds)
 	if err != nil {
 		return err
@@ -1519,8 +1526,10 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 	return nil
 }
 
-// Precondition: d.fs.renameMu must be held for reading.
-func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
+// Precondition: fs.renameMu must be held for reading.
+//
+// +checklocksread:fs.renameMu
+func (fs *filesystem) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, opts vfs.SetStatOptions) error {
 	mode := linux.FileMode(d.mode.Load())
 	if err := vfs.CheckSetStat(ctx, rp.Credentials(), &opts, mode, d.accessACL.Load(), auth.KUID(d.uid.Load()), auth.KGID(d.gid.Load())); err != nil {
 		return err
@@ -1530,13 +1539,13 @@ func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts 
 		return err
 	}
 	defer mnt.EndWrite()
-	if err := d.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, d); err != nil {
 		return err
 	}
 	// Changes to d's attributes are serialized by d.copyMu.
 	d.copyMu.Lock()
 	defer d.copyMu.Unlock()
-	if err := d.fs.vfsfs.VirtualFilesystem().SetStatAt(ctx, d.fs.creds, &vfs.PathOperation{
+	if err := fs.vfsfs.VirtualFilesystem().SetStatAt(ctx, fs.creds, &vfs.PathOperation{
 		Root:  d.upperVD,
 		Start: d.upperVD,
 	}, &opts); err != nil {
@@ -1659,7 +1668,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 
 	// Ensure that parent is copied-up before potentially holding child.copyMu
 	// below.
-	if err := parent.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, parent); err != nil {
 		return err
 	}
 
@@ -1824,6 +1833,8 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 }
 
 // Precondition: fs.renameMu must be locked, d.copyMu must be unlocked.
+//
+// +checklocksread:fs.renameMu
 func (fs *filesystem) setXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mount, creds *auth.Credentials, opts *vfs.SetXattrOptions) error {
 	// Handle POSIX ACLs separately
 	if strings.HasPrefix(opts.Name, linux.XATTR_SYSTEM_PREFIX) {
@@ -1852,7 +1863,7 @@ func (fs *filesystem) setXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mo
 		return err
 	}
 	defer mnt.EndWrite()
-	if err := d.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, d); err != nil {
 		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
@@ -1880,6 +1891,8 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 }
 
 // Precondition: fs.renameMu must be locked, d.copyMu must be unlocked.
+//
+// +checklocksread:fs.renameMu
 func (fs *filesystem) removeXattrLocked(ctx context.Context, d *dentry, mnt *vfs.Mount, creds *auth.Credentials, name string) error {
 	if strings.HasPrefix(name, linux.XATTR_SYSTEM_PREFIX) {
 		aclType, err := vfs.ACLRemoveXattr(creds, name, linux.FileMode(d.mode.Load()), auth.KUID(d.uid.Load()))
@@ -1907,7 +1920,7 @@ func (fs *filesystem) removeXattrLocked(ctx context.Context, d *dentry, mnt *vfs
 		return err
 	}
 	defer mnt.EndWrite()
-	if err := d.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, d); err != nil {
 		return err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
@@ -1951,6 +1964,8 @@ func (fs *filesystem) SetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, 
 }
 
 // Precondition: fs.renameMu must be locked, d.copyMu must be unlocked.
+//
+// +checklocksread:fs.renameMu
 func (fs *filesystem) setPosixACLLocked(ctx context.Context, d *dentry, creds *auth.Credentials, mnt *vfs.Mount, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
 	// Skip ACL update when clearing an already-missing ACL (to prevent unnecessary copy-up)
 	oldACL, err := fs.getPosixACLLocked(ctx, d, t)
@@ -1958,7 +1973,7 @@ func (fs *filesystem) setPosixACLLocked(ctx context.Context, d *dentry, creds *a
 		return nil, 0, err
 	}
 	// Take copyMu to check d.upperVD. Technically d could be copied up between here and the later
-	// call to d.copyUpLocked(), but this would have no effect.
+	// call to fs.copyUpLocked(), but this would have no effect.
 	d.copyMu.RLock()
 	copiedUp := d.upperVD.Ok()
 	d.copyMu.RUnlock()
@@ -1975,7 +1990,7 @@ func (fs *filesystem) setPosixACLLocked(ctx context.Context, d *dentry, creds *a
 		return nil, 0, err
 	}
 	defer mnt.EndWrite()
-	if err := d.copyUpLocked(ctx); err != nil {
+	if err := fs.copyUpLocked(ctx, d); err != nil {
 		return nil, 0, err
 	}
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()

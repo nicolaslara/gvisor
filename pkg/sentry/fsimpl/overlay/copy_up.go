@@ -50,11 +50,13 @@ func (d *dentry) canBeCopiedUp() bool {
 // copyUpLocked ensures that d exists on the upper layer, i.e. d.upperVD.Ok().
 //
 // Preconditions: filesystem.renameMu must be locked.
-func (d *dentry) copyUpLocked(ctx context.Context) error {
-	return d.copyUpMaybeSyntheticMountpointLocked(ctx, false /* forSyntheticMountpoint */)
+// +checklocksread:fs.renameMu
+func (fs *filesystem) copyUpLocked(ctx context.Context, d *dentry) error {
+	return fs.copyUpMaybeSyntheticMountpointLocked(ctx, d, false /* forSyntheticMountpoint */)
 }
 
-func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSyntheticMountpoint bool) error {
+// +checklocksread:fs.renameMu
+func (fs *filesystem) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, d *dentry, forSyntheticMountpoint bool) error {
 	// Fast path.
 	if d.isCopiedUp() {
 		return nil
@@ -62,7 +64,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 
 	// Attach our credentials to the context, as some VFS operations use
 	// credentials from context rather an take an explicit creds parameter.
-	ctx = auth.ContextWithCredentials(ctx, d.fs.creds)
+	ctx = auth.ContextWithCredentials(ctx, fs.creds)
 
 	if !d.canBeCopiedUp() {
 		return linuxerr.EPERM
@@ -74,14 +76,14 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		// d is a filesystem root with no upper layer.
 		return linuxerr.EROFS
 	}
-	if err := parent.copyUpMaybeSyntheticMountpointLocked(ctx, forSyntheticMountpoint); err != nil {
+	if err := fs.copyUpMaybeSyntheticMountpointLocked(ctx, parent, forSyntheticMountpoint); err != nil {
 		return err
 	}
 
 	d.copyMu.Lock()
 	defer d.copyMu.Unlock()
 	if d.upperVD.Ok() {
-		// Raced with another call to d.copyUpLocked().
+		// Raced with another call to fs.copyUpLocked().
 		return nil
 	}
 	if d.vfsd.IsDead() {
@@ -90,13 +92,13 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 
 	// Obtain settable timestamps from the lower layer.
-	vfsObj := d.fs.vfsfs.VirtualFilesystem()
+	vfsObj := fs.vfsfs.VirtualFilesystem()
 	oldpop := vfs.PathOperation{
 		Root:  d.lowerVDs[0],
 		Start: d.lowerVDs[0],
 	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
-	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
+	oldStat, err := vfsObj.StatAt(ctx, fs.creds, &oldpop, &vfs.StatOptions{
 		Mask: timestampsMask,
 	})
 	if err != nil {
@@ -115,9 +117,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	cleanupUndoCopyUp := func() {
 		var err error
 		if ftype == linux.S_IFDIR {
-			err = vfsObj.RmdirAt(ctx, d.fs.creds, &newpop)
+			err = vfsObj.RmdirAt(ctx, fs.creds, &newpop)
 		} else {
-			err = vfsObj.UnlinkAt(ctx, d.fs.creds, &newpop)
+			err = vfsObj.UnlinkAt(ctx, fs.creds, &newpop)
 		}
 		if err != nil {
 			panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to delete upper layer file after copy-up error: %v", err))
@@ -129,14 +131,14 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	switch ftype {
 	case linux.S_IFREG:
-		oldFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &oldpop, &vfs.OpenOptions{
+		oldFD, err := vfsObj.OpenAt(ctx, fs.creds, &oldpop, &vfs.OpenOptions{
 			Flags: linux.O_RDONLY,
 		})
 		if err != nil {
 			return err
 		}
 		defer oldFD.DecRef(ctx)
-		newFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &newpop, &vfs.OpenOptions{
+		newFD, err := vfsObj.OpenAt(ctx, fs.creds, &newpop, &vfs.OpenOptions{
 			Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
 			// d.mode can be read because d.copyMu is locked.
 			Mode: linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
@@ -197,14 +199,14 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.upperVD.IncRef()
 
 	case linux.S_IFDIR:
-		if err := vfsObj.MkdirAt(ctx, d.fs.creds, &newpop, &vfs.MkdirOptions{
+		if err := vfsObj.MkdirAt(ctx, fs.creds, &newpop, &vfs.MkdirOptions{
 			// d.mode can be read because d.copyMu is locked.
 			Mode:                   linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
 			ForSyntheticMountpoint: forSyntheticMountpoint,
 		}); err != nil {
 			return err
 		}
-		if err := vfsObj.SetStatAt(ctx, d.fs.creds, &newpop, &vfs.SetStatOptions{
+		if err := vfsObj.SetStatAt(ctx, fs.creds, &newpop, &vfs.SetStatOptions{
 			Stat: linux.Statx{
 				Mask: linux.STATX_UID | linux.STATX_GID | oldStat.Mask&timestampsMask | linux.STATX_MODE,
 				// d.{uid,gid,mode} can be read because d.copyMu is locked.
@@ -220,7 +222,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		acl := d.accessACL.Load()
-		newACL, newMode, err := vfsObj.SetPosixACLAt(ctx, d.fs.creds, &newpop, vfs.AccessACL, acl, false /* clearSGID */)
+		newACL, newMode, err := vfsObj.SetPosixACLAt(ctx, fs.creds, &newpop, vfs.AccessACL, acl, false /* clearSGID */)
 		if err == nil {
 			d.accessACL.Store(newACL)
 			d.mode.Store(uint32(newMode))
@@ -232,7 +234,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		defaultACL := d.defaultACL.Load()
-		newDefaultACL, _, err := vfsObj.SetPosixACLAt(ctx, d.fs.creds, &newpop, vfs.DefaultACL, defaultACL, false /* clearSGID */)
+		newDefaultACL, _, err := vfsObj.SetPosixACLAt(ctx, fs.creds, &newpop, vfs.DefaultACL, defaultACL, false /* clearSGID */)
 		if err == nil {
 			d.defaultACL.Store(newDefaultACL)
 		} else if defaultACL == nil && linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
@@ -482,29 +484,36 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
 //   - d.isDir().
-func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
+//
+// +checklocksread:fs.renameMu
+func (fs *filesystem) copyUpDescendantsLocked(ctx context.Context, d *dentry, ds **[]*dentry) error {
+	d.dirMu.NestedLock(dirLockChild)
 	dirents, err := d.getDirentsLocked(ctx)
 	if err != nil {
+		d.dirMu.NestedUnlock(dirLockChild)
 		return err
 	}
+	var children []*dentry
 	for _, dirent := range dirents {
 		if dirent.Name == "." || dirent.Name == ".." {
 			continue
 		}
-		child, _, err := d.fs.getChildLocked(ctx, d, dirent.Name, ds)
+		child, _, err := fs.getChildLocked(ctx, d, dirent.Name, ds)
 		if err != nil {
+			d.dirMu.NestedUnlock(dirLockChild)
 			return err
 		}
-		if err := child.copyUpLocked(ctx); err != nil {
+		children = append(children, child)
+	}
+	d.dirMu.NestedUnlock(dirLockChild)
+
+	for _, child := range children {
+		if err := fs.copyUpLocked(ctx, child); err != nil {
 			return err
 		}
 		if child.isDir() {
-			child.dirMu.Lock()
-			err := child.copyUpDescendantsLocked(ctx, ds)
-			child.dirMu.Unlock()
-			if err != nil {
+			if err := fs.copyUpDescendantsLocked(ctx, child, ds); err != nil {
 				return err
 			}
 		}
