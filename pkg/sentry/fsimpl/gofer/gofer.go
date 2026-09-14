@@ -86,6 +86,7 @@ const (
 	moptCache                    = "cache"
 	moptDcache                   = "dcache"
 	moptForcePageCache           = "force_page_cache"
+	moptBounceHostReads          = "bounce_host_reads"
 	moptLimitHostFDTranslation   = "limit_host_fd_translation"
 	moptOverlayfsStaleRead       = "overlayfs_stale_read"
 	moptDisableFileHandleSharing = "disable_file_handle_sharing"
@@ -111,7 +112,7 @@ const (
 )
 
 // SupportedMountOptions is the set of mount options that can be set externally.
-var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache}
+var SupportedMountOptions = []string{moptOverlayfsStaleRead, moptDisableFileHandleSharing, moptDcache, moptBounceHostReads}
 
 const (
 	defaultMaxCachedDentries  = 1000
@@ -313,6 +314,20 @@ type filesystemOptions struct {
 	// memory mappings even if available; instead, the client must perform its
 	// own caching of regular file pages. This is primarily useful for testing.
 	forcePageCache bool
+
+	// If bounceHostReads is true, application reads that would be served
+	// directly from a host FD are first read into a sentry-owned buffer and
+	// then copied to application memory, so that a host read that blocks
+	// (e.g. on a network-backed FUSE mount) does not block while holding the
+	// application's memory manager lock, which would stall every other
+	// thread in the application that faults or copies memory.
+	//
+	// This restores Linux semantics for a slow read (only the reading thread
+	// waits) at the cost of one extra memory copy per read. It does not bound
+	// how long that thread waits: a mount whose host reads can stall must
+	// still enforce its own deadline on the host side. Writes are unaffected.
+	// Enable per mount with the "bounce_host_reads" mount option.
+	bounceHostReads bool
 
 	// If limitHostFDTranslation is true, apply maxFillRange() constraints to
 	// host FD mappings returned by dentry.(memmap.Mappable).Translate(). This
@@ -592,6 +607,10 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	if _, ok := mopts[moptForcePageCache]; ok {
 		delete(mopts, moptForcePageCache)
 		fsopts.forcePageCache = true
+	}
+	if _, ok := mopts[moptBounceHostReads]; ok {
+		delete(mopts, moptBounceHostReads)
+		fsopts.bounceHostReads = true
 	}
 	if _, ok := mopts[moptLimitHostFDTranslation]; ok {
 		delete(mopts, moptLimitHostFDTranslation)

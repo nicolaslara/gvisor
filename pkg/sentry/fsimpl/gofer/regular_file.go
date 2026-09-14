@@ -157,15 +157,99 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 			d.touchAtimeLocked(fd.vfsfd.Mount())
 		}
 	} else {
-		rw := getDentryReadWriter(ctx, d, offset)
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
+		if d.inode.fs.opts.bounceHostReads && d.inode.mmapFD.RacyLoad() >= 0 && !d.inode.fs.opts.forcePageCache {
+			n, readErr = fd.preadBounced(ctx, dst, offset)
+		} else {
+			rw := getDentryReadWriter(ctx, d, offset)
+			n, readErr = dst.CopyOutFrom(ctx, rw)
+			putDentryReadWriter(rw)
+		}
 		if d.inode.fs.opts.interop != InteropModeShared {
 			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
 			d.touchAtime(fd.vfsfd.Mount())
 		}
 	}
 	return n, readErr
+}
+
+// maxBounceHostReadSize is the size of the sentry-owned buffers used by
+// preadBounced. Larger application reads are served in chunks of this size.
+const maxBounceHostReadSize = 1 << 20
+
+// bounceHostReadBufPool recycles preadBounced buffers so a hot read loop does
+// not allocate (and the GC does not have to reclaim) one buffer per read(2).
+//
+// Buffers are returned with the bytes that were actually filled by the host
+// zeroed (see preadBounced), so a stale buffer can never leak an earlier
+// read's contents through a bug that copies out more than the host returned.
+// The pool is per-sentry, so its contents are in any case confined to the
+// container(s) this sentry runs; a sentry hosting multiple containers shares
+// it between them, which the zeroing makes safe.
+var bounceHostReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxBounceHostReadSize)
+		return &b
+	},
+}
+
+// preadBounced reads from the host FD into a sentry-owned buffer and then
+// copies it to dst. This is the same data path as dentryReadWriter.ReadToBlocks
+// takes when a host FD is available, except that the host read does not run
+// while dst's memory manager locks are held: dst.CopyOutFrom would hold
+// mm.activeMu for the whole duration of the host read, whereas dst.CopyOut
+// holds it only while copying from the buffer.
+//
+// This matters when the host FD is a FUSE mount backed by a remote store: a
+// read that blocks for minutes would otherwise block every other thread in the
+// application that faults or copies memory, because mm.activeMu is one
+// writer-preferring RWMutex for the whole address space. Only reads change
+// here: the process stays responsive, but the reading thread still waits for
+// as long as the host takes to answer.
+func (fd *regularFileFD) preadBounced(ctx context.Context, dst usermem.IOSequence, offset int64) (int64, error) {
+	d := fd.dentry()
+	bufp := bounceHostReadBufPool.Get().(*[]byte)
+	full := *bufp
+	// Track the high-water mark of bytes the host wrote into the buffer so we
+	// zero exactly that prefix before returning it to the pool.
+	var dirty uint64
+	defer func() {
+		clear(full[:dirty])
+		bounceHostReadBufPool.Put(bufp)
+	}()
+
+	var done int64
+	for dst.NumBytes() > 0 {
+		buf := full
+		if rem := dst.NumBytes(); rem < int64(len(buf)) {
+			buf = buf[:rem]
+		}
+		d.inode.handleMu.RLock()
+		h := d.inode.readHandle()
+		n, err := h.readToBlocksAt(ctx, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf)), uint64(offset))
+		d.inode.handleMu.RUnlock()
+		if n > dirty {
+			dirty = n
+		}
+		if n > 0 {
+			// Only the n bytes the host returned for this call are copied
+			// out; the rest of buf may hold stale data from an earlier read.
+			cp, cpErr := dst.CopyOut(ctx, buf[:n])
+			done += int64(cp)
+			offset += int64(cp)
+			dst = dst.DropFirst(cp)
+			if cpErr != nil {
+				return done, cpErr
+			}
+		}
+		if err != nil {
+			return done, err
+		}
+		if n < uint64(len(buf)) {
+			// Short read from the host; return it as-is like a direct read would.
+			break
+		}
+	}
+	return done, nil
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
